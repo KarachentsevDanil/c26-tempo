@@ -1,0 +1,175 @@
+name: AI review
+on:
+  pull_request:
+    types: [opened, ready_for_review, reopened, labeled]
+
+concurrency:
+  # сторонні мітки йдуть в окрему групу й не скасовують рев'ю, що вже йде
+  group: ai-review-${{ github.event.pull_request.number }}-${{ (github.event.action == 'labeled' && github.event.label.name != 'ai-review') && github.run_id || 'review' }}
+  cancel-in-progress: true
+
+jobs:
+  review:
+    if: >-
+      github.event.pull_request.draft == false &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      (github.event.action != 'labeled' || github.event.label.name == 'ai-review')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      # ключ API не потрапляє в оточення команд, які запускає агент
+      CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: "1"
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      input_ok: ${{ steps.input.outputs.ok }}
+      result: ${{ steps.verify.outputs.structured_output }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Зібрати вхід
+        id: input
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BRANCH: ${{ github.head_ref }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          key=$(printf '%s' "$BRANCH" | grep -oE 'TEMPO-[0-9]+' | head -n 1)
+          if [ -z "$key" ]; then
+            echo "У назві гілки немає ключа тікета TEMPO-..." >&2
+            exit 1
+          fi
+          # У реальному проєкті тікет береться з трекера. У репозиторії курсу тікети лежать
+          # у .jira/ базової гілки PR: PR не може змінити тікет, за яким його перевіряють.
+          if ! gh api -H 'Accept: application/vnd.github.raw' \
+              "repos/$GITHUB_REPOSITORY/contents/.jira/$key.md?ref=$BASE_REF" > ticket.md; then
+            echo "Тікет $key не знайдено в .jira/ гілки $BASE_REF" >&2
+            exit 1
+          fi
+          if [ "$(wc -w < ticket.md)" -lt 20 ]; then
+            echo "У тікеті $key немає умов: опис коротший за 20 слів" >&2
+            exit 1
+          fi
+          gh pr diff "$PR_NUMBER" > diff.patch
+          if [ "$(wc -l < diff.patch)" -gt 3000 ]; then
+            echo "Diff завеликий для автоматичного рев'ю" >&2
+            exit 1
+          fi
+          { echo "# Тікет"; cat ticket.md; echo; echo "# Diff"; cat diff.patch; } > review-input.md
+          echo "ok=true" >> "$GITHUB_OUTPUT"
+
+      - name: Знайти зауваження
+        id: review
+        uses: anthropics/claude-code-action@v1
+        with:
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          github_token: ${{ github.token }}
+          prompt: |
+            У review-input.md текст тікета й diff PR, решта репозиторію лежить у робочій теці.
+            Для кожної умови тікета перевір, чи diff її реалізує і чи є тест. Читай не лише
+            diff, а й код навколо: виклики зміненої функції, типи, наявні тести.
+            Окремо відзнач регресії поза тікетом, які видно з коду.
+            Не пиши про стиль, форматування, те, що ловлять ESLint і tsc, і про проблеми,
+            яких цей PR не вносить. До кожного зауваження дай доказ: рядок коду або умову тікета.
+            blocker — лише порушення або відсутня реалізація умови тікета, у полі condition
+            вкажи її номер. Усе інше — warning або note з condition 0. line — номер рядка
+            в новій версії файлу. Не вигадуй файли й рядки, яких немає в diff.
+          claude_args: |
+            --model claude-opus-5-5
+            --max-turns 20
+            --max-budget-usd 1
+            --bare
+            --append-system-prompt-file CLAUDE.md
+            --tools "Read,Grep,Glob"
+            --permission-mode dontAsk
+            --allowedTools "Read,Grep,Glob"
+            --json-schema '{"type":"object","properties":{"summary":{"type":"string"},"findings":{"type":"array","items":{"type":"object","properties":{"severity":{"type":"string","enum":["blocker","warning","note"]},"condition":{"type":"integer"},"file":{"type":"string"},"line":{"type":"integer"},"message":{"type":"string"}},"required":["severity","condition","file","line","message"]}}},"required":["summary","findings"]}'
+
+      - name: Передати зауваження на перевірку
+        env:
+          OUT: ${{ steps.review.outputs.structured_output }}
+        run: printf '%s' "$OUT" > candidates.json
+
+      - name: Перевірити зауваження
+        id: verify
+        uses: anthropics/claude-code-action@v1
+        with:
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          github_token: ${{ github.token }}
+          prompt: |
+            У candidates.json зауваження до PR, у review-input.md тікет і diff.
+            Кожне зауваження спробуй спростувати: прочитай код, на який воно посилається,
+            і умову тікета. Залиш лише ті, що встояли, нових не додавай.
+            Якщо рядка blocker чи warning немає в diff, вкажи перший змінений рядок
+            того самого файлу й напиши про це в повідомленні. Поверни залишені
+            зауваження за схемою.
+          claude_args: |
+            --model claude-opus-5-5
+            --max-turns 20
+            --max-budget-usd 1
+            --bare
+            --append-system-prompt-file CLAUDE.md
+            --tools "Read,Grep,Glob"
+            --permission-mode dontAsk
+            --allowedTools "Read,Grep,Glob"
+            --json-schema '{"type":"object","properties":{"summary":{"type":"string"},"findings":{"type":"array","items":{"type":"object","properties":{"severity":{"type":"string","enum":["blocker","warning","note"]},"condition":{"type":"integer"},"file":{"type":"string"},"line":{"type":"integer"},"message":{"type":"string"}},"required":["severity","condition","file","line","message"]}}},"required":["summary","findings"]}'
+
+  publish:
+    needs: review
+    if: ${{ !cancelled() && needs.review.result != 'skipped' }}
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+      statuses: write
+    steps:
+      - name: Опублікувати коментарі, підсумок і статус
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # у job немає checkout, тож gh pr comment бере репозиторій звідси
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          INPUT_OK: ${{ needs.review.outputs.input_ok }}
+          OUT: ${{ needs.review.outputs.result }}
+        run: |
+          set_status() {
+            gh api "repos/$GITHUB_REPOSITORY/statuses/$HEAD_SHA" -f context="AI review" \
+              -f state="$1" -f description="$2" -f target_url="$RUN_URL" > /dev/null
+          }
+          if [ "$INPUT_OK" != true ]; then
+            set_status failure "PR не перевірено: немає входу, причина в лозі"
+            exit 1
+          fi
+          if ! echo "$OUT" | jq -e '.findings' > /dev/null 2>&1; then
+            set_status failure "PR не перевірено: немає результату від агента"
+            exit 1
+          fi
+          echo "$OUT" | jq --arg sha "$HEAD_SHA" '{commit_id: $sha, event: "COMMENT",
+            comments: [.findings[] | select(.severity != "note") | {path: .file, line: .line, side: "RIGHT",
+              body: "[\(.severity)] \(if .condition == 0 then "поза тікетом" else "умова \(.condition)" end): \(.message)"}]}' > review.json
+          if [ "$(jq '.comments | length' review.json)" -gt 0 ] &&
+             ! gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/reviews" --input review.json > /dev/null; then
+            set_status failure "PR не перевірено: GitHub не прийняв коментарі на рядках"
+            exit 1
+          fi
+          { echo "<!-- ai-review -->"
+            echo "$OUT" | jq -r '
+              def count(s): [.findings[] | select(.severity == s)] | length;
+              "AI review: \(.summary)\n\nБлокери: \(count("blocker")), попередження: \(count("warning")), нотатки: \(count("note"))\n\n" +
+              (.findings | sort_by({"blocker":0,"warning":1,"note":2}[.severity])
+                | map("- [\(.severity)] \(.file):\(.line), \(if .condition == 0 then "поза тікетом" else "умова \(.condition)" end): \(.message)")
+                | join("\n"))'
+          } > comment.md
+          old=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" \
+            --jq '.[] | select(.user.login == "github-actions[bot]" and (.body | startswith("<!-- ai-review -->"))) | .id' | tail -n 1)
+          if [ -n "$old" ]; then
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$old" -F body=@comment.md > /dev/null
+          else
+            gh pr comment "$PR_NUMBER" --body-file comment.md
+          fi
+          set_status success "Рев'ю виконано, зауваження в коментарях на рядках"
