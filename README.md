@@ -32,7 +32,7 @@
    gh label create docs --repo <ваш-логін>/c26-tempo
    ```
 
-5. Для workflow з theory-1 установіть Claude GitHub App (github.com/apps/claude) на форк. Workflow з theory-2 працює з токеном job і App не потребує.
+5. Для workflow з theory-1 установіть Claude GitHub App (github.com/apps/claude) на форк і зробіть `theory-1` гілкою за замовчуванням: Settings → General → Default branch. Дія з App звіряє файл workflow з версією в гілці за замовчуванням і без збігу пропускається: кроки зелені, а статус `AI review` — «PR не перевірено». Для workflow з theory-2 поверніть `main` гілкою за замовчуванням: він працює з токеном job і App не потребує.
 6. Додайте правило для гілок `main` і `theory-1`: обов'язкова перевірка `AI review` і «Require conversation resolution before merging».
 7. Відкрийте PR усередині свого форку:
    - theory-2: база `main`, гілка `feature/TEMPO-731-cancel-refund`;
@@ -46,6 +46,17 @@
 
 PR із форка в цей репозиторій рев'ю не запускає: у таких прогонах немає секретів (theory-2).
 
+## Ручний пропуск для PR із форків
+
+Мітка `ai-review-skip` на PR із форка працює через `ai-review-skip.yml` на події `pull_request_target`. У публічному репозиторії GitHub за замовчуванням блокує цю подію. Щоб workflow запускався, створіть політику:
+
+1. Settings → Actions → Policies → New policy.
+2. Enforcement status: Active.
+3. Add target → шлях `.github/workflows/ai-review-skip.yml`. Критерій «All workflows» приберіть: Restrict events дозволяє лише вибрані події, і без цього під обмеження потрапили б усі workflow.
+4. Restrict events → лише `pull_request_target`.
+
+`ai-review-skip.yml` нічого не завантажує з гілки PR і має лише `statuses: write`, тож дозволити йому цю подію безпечно.
+
 ## Модель і вартість
 
 Workflow фіксують `--model claude-opus-5-5`: для рев'ю радимо Opus. Щоб заощадити, поставте `claude-sonnet-5-5` або `claude-haiku-5-5`. Міняйте рядок `--model` у `.github/workflows/ai-review.yml` базової гілки (`main` або `theory-1`) свого форку. Не міняйте його в гілці PR: тоді зміна workflow потрапить у diff, який читає агент.
@@ -56,7 +67,6 @@ Workflow фіксують `--model claude-opus-5-5`: для рев'ю радим
 
 - У кейсі репозиторій приватний. Цей репозиторій публічний: на GitHub Free правила для гілок працюють лише в публічних репозиторіях.
 - Тікети лежать у `.jira/`, а не в Jira. Секретів Jira немає.
-- Job із агентом задає `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: "1"`: ключ API не потрапляє в оточення команд, які запускає агент.
 - Інтеграційних тестів і staging-бази немає: `ci.yml` запускає typecheck, lint і unit-тести.
 
 ## Перевірка змін
