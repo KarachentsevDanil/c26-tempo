@@ -21,7 +21,7 @@
 
 Потрібен ключ Anthropic API. Створіть його в Claude Console (platform.claude.com) в окремому workspace з місячним лімітом.
 
-1. Зробіть форк репозиторію.
+1. Зробіть форк репозиторію. Зніміть позначку «Copy the `main` branch only»: потрібні всі гілки.
 2. У форку відкрийте вкладку Actions і ввімкніть workflow.
 3. Додайте секрет: Settings → Secrets and variables → Actions → New repository secret, ім'я `ANTHROPIC_API_KEY`.
 4. Перевірте мітки `ai-review`, `ai-review-skip` і `docs`. Якщо їх немає, створіть:
